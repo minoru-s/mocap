@@ -75,6 +75,7 @@ const metrics = {};
     await check('All five analysis tools receive the same numeric input values', async () => {
         const full = Papa.parse(fs.readFileSync(small, 'utf8')).data;
         const headers = full.slice(0, 7);
+        let bodyNames;
         for (const mode of ['position', 'rotation', 'distance']) {
             const rows = await load(small, mode);
             assert.deepEqual(plain(rows.slice(0, 7)), headers);
@@ -87,14 +88,16 @@ const metrics = {};
             assert.equal(numeric.filter(row => row[1] !== '').length, expected.length);
             const c = analysisContext(['extractRigidBodies', 'parseHeaderWide', 'parseHeaderDistance', 'parseHeaderTrimming', 'extractRigidBodiesStd']);
             if (mode === 'position') {
-                assert.equal(c.extractRigidBodies(rows).length, 8);
-                assert.equal(Object.keys(c.parseHeaderWide(rows).rigidBodyInfo).length, 8);
-                assert.equal(c.parseHeaderTrimming(rows).rigidBodies.length, 8);
+                bodyNames = plain(c.extractRigidBodies(rows).map(body => body.name));
+                assert.equal(bodyNames.length, 8);
+                assert(bodyNames.includes('Red_body') && bodyNames.includes('Red_body (2)'));
+                assert.deepEqual(Object.keys(c.parseHeaderWide(rows).rigidBodyInfo), bodyNames);
+                assert.deepEqual(plain(c.parseHeaderTrimming(rows).rigidBodies), bodyNames);
             } else if (mode === 'rotation') {
-                assert.equal(Object.keys(c.extractRigidBodiesStd(rows, { typeRowIndex: 2, nameRowIndex: 3, propertyRowIndex: 5, dataStartIndex: 7 })).length, 8);
+                assert.deepEqual(Object.keys(c.extractRigidBodiesStd(rows, { typeRowIndex: 2, nameRowIndex: 3, propertyRowIndex: 5, dataStartIndex: 7 })), bodyNames);
             } else {
                 const parsed = c.parseHeaderDistance(rows);
-                assert.equal(parsed.objects.rigidBodies.length, 8);
+                assert.deepEqual(plain(parsed.objects.rigidBodies.map(body => body.name)), bodyNames);
                 assert.equal(parsed.objects.markers.length, 53);
             }
         }
@@ -107,6 +110,22 @@ const metrics = {};
         assert.equal(distance.storage.rowCount, 55024);
         assert.equal(distance.storage.columnIndices.length, 401);
         assert.equal(distance[7][1], positionRows[7][1]);
+        const { rawData, objects } = analysisContext(['parseHeaderDistance']).parseHeaderDistance(distance);
+        const body = objects.rigidBodies[0];
+        const c = analysisContext(['calculateAveragePosition'], { fileDataStoreDistance: {rawData} });
+        const position = c.calculateAveragePosition(body, 0, false, 'mm');
+        assert(position.validCount > 1000 && position.rms > 2 && position.max >= position.rms);
+        assert(Number.isFinite(position.peakTime));
+        const boundary = distance.storage.offsets[1];
+        const subset = rawData.slice(boundary - 4, boundary + 7);
+        for (const view of [subset, subset.filter((_, index) => index % 2 === 0)]) {
+            let count = 0;
+            view.forEachPosition(body, (time,x,y,z) => {
+                const frame = view[count++];
+                assert.deepEqual([time,x,y,z], [frame[1], frame[body.xIndex], frame[body.yIndex], frame[body.zIndex]]);
+            });
+            assert.equal(count, view.length);
+        }
     });
     await check('Repeated threshold changes leave original timestamps and results intact', async () => {
         const motion = Array.from({ length: 30 }, (_, i) => [i, i + 10, Math.max(0, Math.min(20, i - 5)), 0, 0]);
@@ -212,11 +231,11 @@ const metrics = {};
         const ctx = vm.createContext({
             console: { log() {} },
             self: { addEventListener(type, fn) { handlers[type] = fn; }, registration: { scope: 'https://example.invalid/mocap/' }, clients: { claim() {}, matchAll: async () => [] } },
-            caches: { keys: async () => ['mp-pwa-cache-20260501', 'another-app', 'mocap-plus-cache-20261006-v3.3.1'], delete: async name => removed.push(name) }
+            caches: { keys: async () => ['mp-pwa-cache-20260501', 'another-app', 'mocap-plus-cache-20261006-v3.3.1', 'mocap-plus-cache-20261219-v3.4.0'], delete: async name => removed.push(name) }
         });
         vm.runInContext(fs.readFileSync(path.join(root, 'service-worker.js'), 'utf8'), ctx);
         let done; handlers.activate({ waitUntil(promise) { done = promise; } }); await done;
-        assert.deepEqual(removed, ['mp-pwa-cache-20260501']);
+        assert.deepEqual(removed, ['mp-pwa-cache-20260501', 'mocap-plus-cache-20261006-v3.3.1']);
     });
     console.log(JSON.stringify({ tests, metrics }, null, 2));
 })().catch(error => { console.error(error); process.exitCode = 1; });

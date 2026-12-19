@@ -60,6 +60,8 @@ async function check(name, action) { await action(); checks++; console.log('PASS
         assert.deepEqual(plain(api.detectLengthUnit(fixture('Centimeters', 1000))), { unit: null, source: 'unsupported', label: 'Centimeters' });
     });
     await check('Missing-unit estimates resist origin shifts and outliers; ambiguous or stationary data remain unresolved', () => {
+        assert.equal(api.detectLengthUnit(fixture(null, 1000), {headerOnly:true}).unit, null);
+        assert.equal(api.detectLengthUnit(fixture('Meters', 1000), {headerOnly:true}).unit, 'm');
         for (const offset of [0, 1e6]) assert.equal(api.detectLengthUnit(fixture(null, 1, offset)).unit, 'm');
         assert.equal(api.detectLengthUnit(fixture(null, 1000)).unit, 'mm');
         const noisy = fixture(null); noisy[50][2] = 1e7;
@@ -81,7 +83,7 @@ async function check(name, action) { await action(); checks++; console.log('PASS
     });
     await check('Automatic selection preserves grid, range and custom-center dimensions; manual choices remain in control', () => {
         const files = { one: { unitDetection: { unit:'m', source:'header' } } };
-        const c = context(['setDataUnitWide','selectDetectedUnitWide','updateWideUnitInfo'], unitUI(files));
+        const c = context(['setDataUnitWide','selectDetectedUnitWide','updateWideUnitInfo','removeFileButton'], unitUI(files));
         c.selectDetectedUnitWide(); c.updateWideUnitInfo();
         assert.equal(c.selectedDataUnitWide, 'm');
         assert.equal(c.gridSizeInputWide.value, 0.2); assert.equal(c.areaSizeInputWide.value, 5);
@@ -103,11 +105,15 @@ async function check(name, action) { await action(); checks++; console.log('PASS
         const files = { one:{ unitDetection:{ unit:'m',source:'header' } } };
         const hidden = new Set();
         const c = context(['invalidateUnitResultsWide'], {
+            heatmapCanvas: { width: 420, height: 420 }, heatmapTooltip: { classList: { add() {} } },
+            heatmapMaxValueWide: { textContent: '8' }, coverageResultElWide: { textContent: '20' },
             fileDataStoreWide:files, lastSampledDataWide:{ one:[{ x:1 }] }, lastHeatmapGridWide:{ grid:[[1]] },
             is3DTrajectoryRendered:true, trajectoryChartWide:{ destroy() { destroyed++; } },
             disposeTrajectory3D() { disposed++; }, resultsCardWide:{ classList:{ add(name) { hidden.add(name); } } }
         });
         c.invalidateUnitResultsWide();
+        assert.equal(c.heatmapCanvas.width, 0); assert.equal(c.heatmapCanvas.height, 0);
+        assert.equal(c.heatmapMaxValueWide.textContent, '0'); assert.equal(c.coverageResultElWide.textContent, '--');
         assert.equal(c.lastSampledDataWide, null); assert.equal(c.lastHeatmapGridWide, null);
         assert.equal(c.is3DTrajectoryRendered, false); assert(hidden.has('hidden'));
         assert.equal(c.fileDataStoreWide, files); assert.equal(disposed,1); assert.equal(destroyed,1);

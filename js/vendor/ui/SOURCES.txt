@@ -1,0 +1,26 @@
+Mocap Plus browser libraries
+
+These dependencies are served locally for offline use.
+The Tailwind Play CDN script is pinned to version 3.4.17.
+The KaTeX stylesheet retains only the WOFF2 sources. All 20 WOFF2 files
+are unchanged, with the same filenames, from:
+https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/fonts/
+
+Each package's license is included alongside its scripts.
+
+tailwind-3.4.17.js    https://cdn.tailwindcss.com/3.4.17
+chart.umd.min.js    https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.min.js
+jspdf.umd.min.js    https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js
+html2canvas.min.js    https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js
+chartjs-plugin-zoom.min.js    https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js
+chartjs-plugin-annotation.min.js    https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@3.0.1/dist/chartjs-plugin-annotation.min.js
+katex.min.css    https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css
+katex.min.js    https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js
+auto-render.min.js    https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js
+tailwindcss.LICENSE.txt    https://cdn.jsdelivr.net/npm/tailwindcss@3.4.17/LICENSE
+chart.js.LICENSE.txt    https://cdn.jsdelivr.net/npm/chart.js@4.4.9/LICENSE.md
+jspdf.LICENSE.txt    https://cdn.jsdelivr.net/npm/jspdf@2.5.1/LICENSE
+html2canvas.LICENSE.txt    https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/LICENSE
+chartjs-plugin-zoom.LICENSE.txt    https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/LICENSE.md
+chartjs-plugin-annotation.LICENSE.txt    https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@3.0.1/LICENSE.md
+katex.LICENSE.txt    https://cdn.jsdelivr.net/npm/katex@0.16.9/LICENSE

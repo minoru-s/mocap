@@ -17,6 +17,7 @@
             let leftover = '';
             let headerLines = [];
             let eulerOrder = 'XYZ';
+            const localMarkers = [];
 
             function parseCSVLine(line) {
                 const result = [];
@@ -54,6 +55,88 @@
                     rotations = newRot;
                     
                     capacity = newCapacity;
+                }
+            }
+
+            // The ID of a Rigid Body Marker identifies its body. A measured
+            // Marker has its own ID, even when it describes the very same point.
+            function resolveMarkers(items, localSpace) {
+                const bodies = items.filter(o => o.type === 'Rigid Body');
+                const byId = new Map();
+                for (const body of bodies) {
+                    if (body.id) byId.set(body.id, byId.has(body.id) ? null : body);
+                }
+                function namedBody(marker) {
+                    let match = null;
+                    for (const body of bodies) {
+                        const n = body.rawName;
+                        if (!n || !(marker.rawName.startsWith(n + ':') || marker.rawName.startsWith(n + '_'))) continue;
+                        if (match && match.rawName.length >= n.length) continue;
+                        match = body;
+                    }
+                    if (!match || bodies.some(b => b !== match && b.rawName === match.rawName)) return null;
+                    return match;
+                }
+                const byName = new Map();
+                for (const o of items) {
+                    if (o.type !== 'Marker') continue;
+                    if (o.sourceType === 'Rigid Body Marker') {
+                        o.parent = o.id && byId.size ? byId.get(o.id) : namedBody(o);
+                        o.local = localSpace;
+                    } else {
+                        o.parent = namedBody(o);
+                    }
+                    if (!o.rawName) continue;
+                    if (!byName.has(o.rawName)) byName.set(o.rawName, { models: [], measured: [] });
+                    const group = byName.get(o.rawName);
+                    (o.sourceType === 'Rigid Body Marker' ? group.models : group.measured).push(o);
+                }
+                for (const { models, measured } of byName.values()) {
+                    if (models.length === 1 && measured.length === 1) {
+                        // Prefer observations, including their gaps, over synthetic
+                        // positions. Never fill a tracking loss with model data.
+                        measured[0].parent = models[0].parent;
+                        models[0].omit = true;
+                    } else if (models.length && measured.length) {
+                        for (const m of measured) m.parent = null;
+                    }
+                }
+                const kept = items.filter(o => !o.omit && (!o.local || o.parent?.hasRot));
+                const indices = new Map(kept.map((o, i) => [o, i]));
+                const nameCounts = new Map(), usedNames = new Set();
+                for (const obj of kept) {
+                    obj.parentRbIdx = indices.get(obj.parent) ?? -1;
+                    if (obj.local) localMarkers.push(indices.get(obj));
+                    const key = obj.type + ':' + obj.rawName;
+                    const count = (nameCounts.get(key) || 0) + 1;
+                    nameCounts.set(key, count);
+                    if (count > 1) obj.name += ' (' + count + ')';
+                    while (usedNames.has(obj.type + ':' + obj.name)) obj.name += ' (2)';
+                    usedNames.add(obj.type + ':' + obj.name);
+                }
+                return kept;
+            }
+
+            // Convert model-only points once in the worker, so bounds, playback
+            // and trajectories all use the same space. Parents may follow their
+            // markers in the CSV, so wait until the entire frame has been read.
+            function placeLocalMarkers(offset) {
+                for (const idx of localMarkers) {
+                    const m = (offset + idx) * 3;
+                    const parent = objects[idx].parentRbIdx;
+                    if (!objects[parent].rotationValid) {
+                        positions[m] = positions[m + 1] = positions[m + 2] = NaN;
+                        continue;
+                    }
+                    const b = (offset + parent) * 3, q = (offset + parent) * 4;
+                    const x = positions[m], y = positions[m + 1], z = positions[m + 2];
+                    const u = rotations[q], v = rotations[q + 1], w = rotations[q + 2], s = rotations[q + 3];
+                    // Rotate p by the unit quaternion (a, s): t = 2a × p,
+                    // p' = p + s t + a × t. Then translate by the parent.
+                    const tx = 2 * (v*z - w*y), ty = 2 * (w*x - u*z), tz = 2 * (u*y - v*x);
+                    positions[m] = positions[b] + x + s*tx + v*tz - w*ty;
+                    positions[m + 1] = positions[b + 1] + y + s*ty + w*tx - u*tz;
+                    positions[m + 2] = positions[b + 2] + z + s*tz + u*ty - v*tx;
                 }
             }
 
@@ -115,12 +198,20 @@
                         const nameRow = headerLines[nameRowIdx];
                         const propRow = headerLines[propRowIdx];
                         const axisRow = headerLines[axisRowIdx];
-                        const idRow = headerLines.find(row => row[1] === 'ID') || [];
-                        const metadata = headerLines[0] || [];
-                        const orderIndex = metadata.indexOf('Rotation Type');
-                        if (orderIndex >= 0 && ['XYZ', 'YXZ', 'ZXY', 'ZYX', 'YZX', 'XZY'].includes(metadata[orderIndex + 1])) eulerOrder = metadata[orderIndex + 1];
+                        const idRow = headerLines.find(row => row[1]?.trim() === 'ID') || [];
+                        function metadata(key) {
+                            for (let i = 0; i < typeRowIdx; i++) {
+                                const index = headerLines[i].findIndex(value => value.trim() === key);
+                                if (index >= 0) return headerLines[i][index + 1]?.trim() || '';
+                            }
+                            return '';
+                        }
+                        const order = metadata('Rotation Type').toUpperCase();
+                        if (['XYZ', 'YXZ', 'ZXY', 'ZYX', 'YZX', 'XZY'].includes(order)) eulerOrder = order;
+                        const localSpace = metadata('Coordinate Space').toLowerCase() === 'local';
 
                         const tempObjects = Object.create(null);
+                        const occurrences = new Map();
                         for (let i = 0; i < typeRow.length; i++) {
                             const type = typeRow[i] ? typeRow[i].trim() : '';
                             if (type !== 'Rigid Body' && type !== 'Marker' && type !== 'Rigid Body Marker') continue;
@@ -131,9 +222,19 @@
                             
                             // Rigid Body Marker IDs identify the parent body;
                             // marker names distinguish its individual markers.
-                            const key = JSON.stringify([type, idRow[i] || name, type === 'Rigid Body Marker' ? name : '']);
+                            const id = idRow[i]?.trim() || '';
+                            const identity = JSON.stringify([type, id, !id || type === 'Rigid Body Marker' ? name : '']);
+                            // In files without IDs, keep repeated XYZ blocks separate.
+                            const field = identity + prop + ':' + axis;
+                            const occurrence = occurrences.get(field) || 0;
+                            occurrences.set(field, occurrence + 1);
+                            const key = identity + occurrence;
                             if (!tempObjects[key]) {
-                                tempObjects[key] = { name: name, rawName: name, type: type === 'Rigid Body Marker' ? 'Marker' : type, posIdx: Object.create(null), rotIdx: Object.create(null) };
+                                tempObjects[key] = {
+                                    name, rawName: name, id, sourceType: type,
+                                    type: type === 'Rigid Body Marker' ? 'Marker' : type,
+                                    posIdx: Object.create(null), rotIdx: Object.create(null)
+                                };
                             }
                             if (prop === 'Position') tempObjects[key].posIdx[axis] = i;
                             if (prop === 'Rotation') tempObjects[key].rotIdx[axis] = i;
@@ -142,17 +243,13 @@
                         objects = Object.values(tempObjects).filter(obj => 
                             obj.posIdx.X !== undefined && obj.posIdx.Y !== undefined && obj.posIdx.Z !== undefined
                         ).map(obj => {
-                            obj.hasQuat = (obj.rotIdx.X !== undefined && obj.rotIdx.W !== undefined);
-                            obj.hasEuler = (obj.rotIdx.X !== undefined && obj.rotIdx.W === undefined);
-                            obj.hasRot = obj.hasQuat || obj.hasEuler;
+                            obj.hasRot = ['X','Y','Z'].every(axis => obj.rotIdx[axis] !== undefined);
+                            obj.hasQuat = obj.hasRot && obj.rotIdx.W !== undefined;
+                            obj.hasEuler = obj.hasRot && !obj.hasQuat;
                             return obj;
                         });
 
-                        const nameCounts = Object.create(null);
-                        objects.forEach(obj => {
-                            const count = nameCounts[obj.name] = (nameCounts[obj.name] || 0) + 1;
-                            if (count > 1) obj.name += ' (' + count + ')';
-                        });
+                        objects = resolveMarkers(objects, localSpace);
 
                         numObjects = objects.length;
                         if (numObjects === 0) {
@@ -195,14 +292,14 @@
                             
                             let rx = 0, ry = 0, rz = 0, rw = 1;
                             if (obj.hasQuat) {
-                                let vx = parseFloat(row[obj.rotIdx.X]); rx = isNaN(vx) ? 0 : vx;
-                                let vy = parseFloat(row[obj.rotIdx.Y]); ry = isNaN(vy) ? 0 : vy;
-                                let vz = parseFloat(row[obj.rotIdx.Z]); rz = isNaN(vz) ? 0 : vz;
-                                let vw = parseFloat(row[obj.rotIdx.W]); rw = isNaN(vw) ? 1 : vw;
+                                rx = parseFloat(row[obj.rotIdx.X]);
+                                ry = parseFloat(row[obj.rotIdx.Y]);
+                                rz = parseFloat(row[obj.rotIdx.Z]);
+                                rw = parseFloat(row[obj.rotIdx.W]);
                             } else if (obj.hasEuler) {
-                                let ex = parseFloat(row[obj.rotIdx.X]); ex = isNaN(ex) ? 0 : ex * Math.PI / 180;
-                                let ey = parseFloat(row[obj.rotIdx.Y]); ey = isNaN(ey) ? 0 : ey * Math.PI / 180;
-                                let ez = parseFloat(row[obj.rotIdx.Z]); ez = isNaN(ez) ? 0 : ez * Math.PI / 180;
+                                const ex = parseFloat(row[obj.rotIdx.X]) * Math.PI / 180;
+                                const ey = parseFloat(row[obj.rotIdx.Y]) * Math.PI / 180;
+                                const ez = parseFloat(row[obj.rotIdx.Z]) * Math.PI / 180;
                                 let c1 = Math.cos(ex / 2), s1 = Math.sin(ex / 2);
                                 let c2 = Math.cos(ey / 2), s2 = Math.sin(ey / 2);
                                 let c3 = Math.cos(ez / 2), s3 = Math.sin(ez / 2);
@@ -223,8 +320,12 @@
                                     rx = s1 * c2 * c3 - c1 * s2 * s3; rw = c1 * c2 * c3 + s1 * s2 * s3;
                                 }
                             }
-                            const norm = Math.hypot(rx, ry, rz, rw);
-                            if (norm > 0) { rx /= norm; ry /= norm; rz /= norm; rw /= norm; }
+                            if (obj.hasRot) {
+                                const norm = Math.hypot(rx, ry, rz, rw);
+                                obj.rotationValid = Number.isFinite(norm) && norm > 0;
+                                if (obj.rotationValid) { rx /= norm; ry /= norm; rz /= norm; rw /= norm; }
+                                else { rx = ry = rz = 0; rw = 1; }
+                            }
                             
                             const rBase = (frameCount * numObjects + objIdx) * 4;
                             rotations[rBase] = rx;
@@ -233,6 +334,7 @@
                             rotations[rBase + 3] = rw;
                         }
                         
+                        if (localMarkers.length) placeLocalMarkers(frameCount * numObjects);
                         frameCount++;
                         resizeIfNeeded();
                     }
@@ -250,7 +352,8 @@
                     
                     self.postMessage({
                         type: 'complete',
-                        objects: objects.map(o => ({name: o.name, type: o.type})),
+                        objects: objects.map(({ name, rawName, type, id, sourceType, parentRbIdx }) =>
+                            ({ name, rawName, type, id, sourceType, parentRbIdx })),
                         frameCount: frameCount,
                         times: finalTimes,
                         positions: finalPos,
@@ -269,22 +372,19 @@
         let animationId = null;
         let viewerActive = document.getElementById('mocap-viewer').classList.contains('active');
         
-        let playbackData = {
-            objects: [],
-            numObjects: 0,
-            frameCount: 0,
-            times: null,
-            positions: null,
-            rotations: null,
-            meshes: [],
-            trails: [],
-            markerLineSegments: [],
-            rigidBodyIndices: [], 
-            markerIndices: [] 
-        };
+        function emptyPlaybackData() {
+            return {
+                objects: [], numObjects: 0, frameCount: 0,
+                times: null, positions: null, rotations: null,
+                meshes: [], trails: [], markerLineSegments: [],
+                rigidBodyIndices: [], markerIndices: []
+            };
+        }
+        let playbackData = emptyPlaybackData();
+        let viewerLoading = false;
 
         // UI & Settings Global State
-        const globalSettings = {
+        const defaultAppearance = {
             rbSize: 1.0,
             rbOpacity: 0.5,
             markerSize: 1.0,
@@ -293,6 +393,12 @@
             markerTrailWidth: 0.5,
             trailOpacity: 0.5
         };
+        const globalSettings = { ...defaultAppearance };
+        const viewerSettings = window.MocapSettings;
+        const initialPreferences = viewerSettings?.get();
+        if (initialPreferences?.rememberAppearance) {
+            Object.assign(globalSettings, initialPreferences.appearance);
+        }
 
         let isPlaying = false;
         let currentTime = 0;
@@ -314,12 +420,23 @@
         const btnPlay = document.getElementById('btn-play');
         const iconPlay = document.getElementById('icon-play');
         const iconPause = document.getElementById('icon-pause');
+        function fillSlider(input, value, min, max) {
+            const percent = max > min ? Math.round(1000 * (value - min) / (max - min)) / 10 : 0;
+            const size = percent + '% 4px, 100% 4px';
+            if (input.style.backgroundSize !== size) input.style.backgroundSize = size;
+        }
+
         const seekBar = document.getElementById('seek-bar');
         const timeCurrentLabel = document.getElementById('time-current');
         const timeTotalLabel = document.getElementById('time-total');
         const playbackRateSelect = document.getElementById('playback-rate');
         const btnReset = document.getElementById('btn-reset');
+        const maximizePanelBtn = document.getElementById('maximize-panel-btn');
         const noSelectionHint = document.getElementById('no-selection-hint');
+        const noSelectionTitle = document.getElementById('no-selection-title');
+        const noSelectionDescription = document.getElementById('no-selection-description');
+        const compactSelectionHint = document.getElementById('compact-selection-hint');
+        let selectionHintState = '';
         
         const toggleRb = document.getElementById('toggle-rb');
         const toggleMarker = document.getElementById('toggle-marker');
@@ -339,8 +456,20 @@
         const raycaster = new THREE.Raycaster();
         const mouse = new THREE.Vector2();
 
-        initThreeJS();
-        setupEventListeners();
+        if (initThreeJS()) setupEventListeners();
+        viewerSettings?.registerTool('mocap-viewer', {
+            status: () => viewerLoading ? 'busy' : playbackData.frameCount ? 'ready' : 'empty',
+            clear() {
+                if (viewerLoading || !playbackData.frameCount) return false;
+                resetApp();
+                return true;
+            }
+        });
+
+        function setViewerQuality(quality) {
+            const cap = quality === 'light' ? 1 : 2;
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cap));
+        }
 
         function initThreeJS() {
             const canvas = document.getElementById('three-canvas');
@@ -348,9 +477,14 @@
             const w = Math.max(1, container ? container.clientWidth : window.innerWidth);
             const h = Math.max(1, container ? container.clientHeight : window.innerHeight);
             
-            renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true });
+            try {
+                renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true });
+            } catch {
+                dropZoneContainer.textContent = '3D表示にはWebGLが必要です。ブラウザのグラフィック設定をご確認ください。';
+                return false;
+            }
             renderer.setSize(w, h);
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            setViewerQuality(initialPreferences?.quality);
 
             scene = new THREE.Scene();
             scene.background = new THREE.Color(0x111827);
@@ -377,6 +511,7 @@
             });
             document.addEventListener('visibilitychange', syncViewerRendering);
             syncViewerRendering();
+            return true;
         }
 
         function syncViewerRendering() {
@@ -420,6 +555,7 @@
                 }
                 
                 seekBar.value = currentTime;
+                fillSlider(seekBar, currentTime, 0, duration);
                 timeCurrentLabel.textContent = formatTime(currentTime);
             }
             lastRealTime = time;
@@ -460,6 +596,7 @@
             
             seekBar.addEventListener('input', (e) => {
                 currentTime = parseFloat(e.target.value);
+                fillSlider(seekBar, currentTime, 0, duration);
                 timeCurrentLabel.textContent = formatTime(currentTime);
                 applyFrameData(currentTime); 
             });
@@ -508,20 +645,40 @@
             });
 
             // Settings Sliders
-            const settingKeys = ['rb-size', 'rb-opacity', 'marker-size', 'marker-opacity', 'rb-trail-width', 'marker-trail-width', 'trail-opacity'];
-            settingKeys.forEach(key => {
+            function saveAppearance() {
+                if (viewerSettings?.get().rememberAppearance) viewerSettings.saveAppearance({ ...globalSettings });
+            }
+            const syncSliders = Object.keys(defaultAppearance).map(objKey => {
+                const key = objKey.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase());
                 const el = document.getElementById(`set-${key}`);
                 const valEl = document.getElementById(`val-${key}`);
-                el.addEventListener('input', (e) => {
-                    const v = parseFloat(e.target.value);
-                    valEl.textContent = key.includes('size') ? v.toFixed(1) + 'x' : (key.endsWith('-width') ? v + 'px' : v.toFixed(1));
-                    
-                    const parts = key.split('-');
-                    const objKey = parts.map((part, i) => i === 0 ? part : part.charAt(0).toUpperCase() + part.slice(1)).join('');
-                    globalSettings[objKey] = v;
-                    
-                    applySettingsToMaterials();
+                function sync() {
+                    const value = globalSettings[objKey];
+                    el.value = String(value);
+                    fillSlider(el, value, Number(el.min), Number(el.max));
+                    valEl.textContent = key.endsWith('-width') ? value + 'px' : value.toFixed(1) + (key.endsWith('-size') ? 'x' : '');
+                }
+                sync();
+                el.addEventListener('input', () => {
+                    globalSettings[objKey] = Number(el.value);
+                    sync();
+                    applyAppearance();
                 });
+                el.addEventListener('change', saveAppearance);
+                return sync;
+            });
+
+            window.addEventListener('mocap-settingschange', ({ detail: { settings, previous, reset } }) => {
+                // Playback and selection defaults only apply when opening a new CSV.
+                if (settings.quality !== previous.quality) setViewerQuality(settings.quality);
+                if (reset) {
+                    Object.assign(globalSettings, defaultAppearance);
+                    syncSliders.forEach(sync => sync());
+                    playbackRateSelect.value = String(settings.playbackRate);
+                    applyAppearance();
+                } else if (settings.rememberAppearance && !previous.rememberAppearance) {
+                    saveAppearance();
+                }
             });
 
             // Raycaster Mouse Update
@@ -541,23 +698,25 @@
                 tooltip.style.top = (event.clientY - (rect ? rect.top : 0) + 15) + 'px';
             });
             // Minimize/Maximize panel
-            const _minimizeBtn = document.getElementById('minimize-panel-btn');
-            const _maximizeBtn = document.getElementById('maximize-panel-btn');
-            const _rightPanel = document.getElementById('right-panel');
-            if (_minimizeBtn && _maximizeBtn && _rightPanel) {
-                _minimizeBtn.addEventListener('click', () => {
-                    _rightPanel.classList.remove('flex');
-                    _rightPanel.classList.add('hidden');
-                    _maximizeBtn.classList.remove('hidden');
-                    _maximizeBtn.classList.add('flex');
-                });
-                _maximizeBtn.addEventListener('click', () => {
-                    _rightPanel.classList.add('flex');
-                    _rightPanel.classList.remove('hidden');
-                    _maximizeBtn.classList.remove('flex');
-                    _maximizeBtn.classList.add('hidden');
-                });
+            function closeViewerPanel() {
+                rightPanel.classList.remove('flex');
+                rightPanel.classList.add('hidden');
+                maximizePanelBtn.classList.remove('hidden');
+                maximizePanelBtn.classList.add('flex');
+                maximizePanelBtn.focus();
             }
+            document.getElementById('minimize-panel-btn').addEventListener('click', closeViewerPanel);
+            document.getElementById('viewer-panel-done').addEventListener('click', closeViewerPanel);
+            rightPanel.addEventListener('keydown', event => {
+                if (event.key === 'Escape') closeViewerPanel();
+            });
+            maximizePanelBtn.addEventListener('click', () => {
+                rightPanel.classList.add('flex');
+                rightPanel.classList.remove('hidden');
+                maximizePanelBtn.classList.remove('flex');
+                maximizePanelBtn.classList.add('hidden');
+                document.getElementById('minimize-panel-btn').focus();
+            });
 
         }
 
@@ -584,11 +743,16 @@
             btnReset.classList.remove('hidden');
         }
 
-        function applySettingsToMaterials() {
+        function applyAppearance() {
             if (!playbackData || playbackData.numObjects === 0) return;
 
+            // At 1x the cube side and sphere radius match 3% and 0.3% of the
+            // original view height. Trails and marker links are separate objects.
+            const cubeSide = playbackData.initialViewHeight * 0.03 * globalSettings.rbSize;
+            const markerRadius = playbackData.initialViewHeight * 0.003 * globalSettings.markerSize;
             playbackData.rigidBodyIndices.forEach(rbIdx => {
                 const rbGroup = playbackData.meshes[rbIdx];
+                rbGroup.scale.setScalar(cubeSide);
                 if(rbGroup.children[0]) {
                     rbGroup.children[0].material.opacity = globalSettings.rbOpacity;
                 }
@@ -607,6 +771,7 @@
 
             playbackData.markerIndices.forEach(mIdx => {
                 const mGroup = playbackData.meshes[mIdx];
+                mGroup.scale.setScalar(markerRadius);
                 if(mGroup.children[0]) {
                     mGroup.children[0].material.opacity = globalSettings.markerOpacity;
                 }
@@ -663,7 +828,8 @@
         }
 
         function handleFile(file) {
-            if (!file.name.endsWith('.csv')) {
+            if (viewerLoading) return;
+            if (!/\.csv$/i.test(file.name)) {
                 showAppError('CSVファイルを選択してください。');
                 dropZoneContainer.classList.add('hidden');
                 loadingOverlay.classList.remove('hidden');
@@ -673,7 +839,6 @@
             // 新しいファイル読み込み時に再生位置をリセット
             currentTime = 0;
             currentFrameIdx = 0;
-            isPlaying = false;
             togglePlayback(false);
             toggleAllRbs.checked = false; // 全選択リセット
             noSelectionHint.classList.add('hidden');
@@ -681,7 +846,7 @@
             loadingStatus.textContent = 'ファイルを解析中...';
             loadingStatus.classList.remove('text-red-500');
             progressBar.classList.replace('bg-red-500', 'bg-blue-500');
-            errorDetails.innerHTML = `💡 <span class="font-semibold text-gray-300">最適化技術:</span> 自前の高速CSVパーサとFloat32Arrayによるバッファリングを用いて、大容量データを安全かつ高速に処理しています。`;
+            errorDetails.textContent = 'ファイルを分割して読み込んでいます。完了までお待ちください。';
             btnReset.classList.add('hidden');
             rightPanel.classList.remove('flex'); rightPanel.classList.add('hidden');
 
@@ -690,15 +855,43 @@
             progressPct.textContent = '0';
             progressBar.style.width = '0%';
 
-            const blob = new Blob([workerScript], { type: 'application/javascript' });
-            const workerUrl = URL.createObjectURL(blob);
-            const worker = new Worker(workerUrl);
-
-            const chunkSize = 1024 * 1024 * 2; 
+            viewerLoading = true;
+            viewerSettings?.refresh();
+            const chunkSize = 1024 * 1024 * 2;
             let offset = 0;
-            const reader = new FileReader();
+            let workerUrl, worker, reader;
+            let buildTimer;
+            let settled = false;
+
+            function finish(error) {
+                if (settled) return;
+                settled = true;
+                if (buildTimer !== undefined) clearTimeout(buildTimer);
+                worker?.terminate();
+                if (workerUrl) URL.revokeObjectURL(workerUrl);
+                viewerLoading = false;
+                if (error) {
+                    // A failed scene build may already own part of the recording.
+                    resetApp();
+                    dropZoneContainer.classList.add('hidden');
+                    loadingOverlay.classList.remove('hidden');
+                    showAppError(error);
+                } else {
+                    viewerSettings?.refresh();
+                }
+            }
+
+            try {
+                workerUrl = URL.createObjectURL(new Blob([workerScript], { type: 'application/javascript' }));
+                worker = new Worker(workerUrl);
+                reader = new FileReader();
+            } catch (error) {
+                finish(error.message || 'ファイルの読み込みを開始できませんでした。');
+                return;
+            }
 
             worker.onmessage = function(e) {
+                if (settled) return;
                 const msg = e.data;
                 if (msg.type === 'progress_ack') {
                     const pct = Math.floor((offset / file.size) * 100);
@@ -708,44 +901,50 @@
                 } else if (msg.type === 'complete') {
                     progressPct.textContent = '100';
                     progressBar.style.width = '100%';
-                    setTimeout(() => {
+                    buildTimer = setTimeout(() => {
                         try { buildScene(msg); }
-                        catch (error) { showAppError(error.message); }
-                        finally { worker.terminate(); URL.revokeObjectURL(workerUrl); }
+                        catch (error) {
+                            finish(error.message || '3Dデータを表示できませんでした。');
+                            return;
+                        }
+                        finish();
                     }, 100); 
                 } else if (msg.type === 'error') {
-                    showAppError(msg.message);
-                    worker.terminate();
-                    URL.revokeObjectURL(workerUrl);
+                    finish(msg.message);
                 }
             };
             
             worker.onerror = function(err) {
-                showAppError(`Worker内部エラー: ${err.message}`);
-                worker.terminate();
-                URL.revokeObjectURL(workerUrl);
+                finish(err.message || 'CSVファイルを解析できませんでした。');
             };
+            worker.onmessageerror = () => finish('解析結果を読み込めませんでした。');
 
             function readNextChunk() {
-                if (offset >= file.size) {
-                    worker.postMessage({ type: 'chunk', text: '', isLast: true });
-                    return;
+                try {
+                    if (offset >= file.size) {
+                        worker.postMessage({ type: 'chunk', text: '', isLast: true });
+                        return;
+                    }
+                    reader.readAsText(file.slice(offset, offset + chunkSize));
+                } catch (error) {
+                    finish(error.message || 'ファイルを読み込めませんでした。');
                 }
-                const slice = file.slice(offset, offset + chunkSize);
-                reader.readAsText(slice);
             }
 
             reader.onload = function(e) {
+                if (settled) return;
                 const text = e.target.result;
                 offset += chunkSize;
                 const isLast = offset >= file.size;
-                worker.postMessage({ type: 'chunk', text: text, isLast: isLast });
+                try {
+                    worker.postMessage({ type: 'chunk', text, isLast });
+                } catch (error) {
+                    finish(error.message || 'CSVファイルを解析できませんでした。');
+                }
             };
 
             reader.onerror = function() {
-                showAppError('ファイルの読み込み中にブラウザエラーが発生しました。');
-                worker.terminate();
-                URL.revokeObjectURL(workerUrl);
+                finish('ファイルの読み込み中にブラウザエラーが発生しました。');
             };
 
             readNextChunk(); 
@@ -753,12 +952,16 @@
 
         function buildScene(data) {
             disposeSceneResources();
+            const preferences = viewerSettings?.get();
+            if (preferences) playbackRateSelect.value = String(preferences.playbackRate);
             playbackData = data;
             playbackData.numObjects = data.objects.length;
             duration = data.times[data.frameCount - 1];
             
             seekBar.max = duration;
             seekBar.value = 0;
+            fillSlider(seekBar, 0, 0, 0);
+            timeCurrentLabel.textContent = formatTime(0);
             timeTotalLabel.textContent = formatTime(duration);
             
             while(scene.children.length > 0){ 
@@ -788,26 +991,17 @@
 
             playbackData.markerIndices.forEach(idx => {
                 const marker = data.objects[idx];
-                let parentIdx = -1;
-                for (let rbIdx of playbackData.rigidBodyIndices) {
-                    const rbName = data.objects[rbIdx].rawName || data.objects[rbIdx].name;
-                    if (marker.name.startsWith(rbName + '_') || marker.name.startsWith(rbName + ':')) {
-                        parentIdx = rbIdx;
-                        break;
-                    }
+                // A worker-supplied -1 is deliberate, even on a labelled marker.
+                // Older in-memory data without parent information may use a name.
+                if (marker.parentRbIdx == null) {
+                    const matches = playbackData.rigidBodyIndices.filter(i => {
+                        const name = data.objects[i].rawName || data.objects[i].name;
+                        return marker.name.startsWith(name + ':') || marker.name.startsWith(name + '_');
+                    });
+                    marker.parentRbIdx = matches.length === 1 ? matches[0] : -1;
                 }
-                if (parentIdx === -1) {
-                    for (let rbIdx of playbackData.rigidBodyIndices) {
-                        const rbName = data.objects[rbIdx].rawName || data.objects[rbIdx].name;
-                        if (marker.name.startsWith(rbName)) {
-                            parentIdx = rbIdx;
-                            break;
-                        }
-                    }
-                }
-                playbackData.objects[idx].parentRbIdx = parentIdx;
-                if (parentIdx !== -1) {
-                    playbackData.objects[parentIdx].childMarkers.push(idx);
+                if (marker.parentRbIdx !== -1) {
+                    playbackData.objects[marker.parentRbIdx].childMarkers.push(idx);
                 }
             });
 
@@ -823,11 +1017,12 @@
 
             const bbox = new THREE.Box3();
             const position = new THREE.Vector3();
+            const finite = Number.isFinite;
             for (let i = 0; i < data.positions.length; i += 3) {
                 const x = data.positions[i];
                 const y = data.positions[i+1];
                 const z = data.positions[i+2];
-                if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+                if (finite(x) && finite(y) && finite(z)) {
                     bbox.expandByPoint(position.set(x, y, z));
                 }
             }
@@ -865,7 +1060,7 @@
                     const edgeMesh = new THREE.LineSegments(edges, edgeMat);
                     group.add(edgeMesh);
                     
-                    const axesHelper = new THREE.AxesHelper(1);
+                    const axesHelper = new THREE.AxesHelper(1.2);
                     group.add(axesHelper);
                 } else {
                     const geometry = new THREE.SphereGeometry(1, 16, 16);
@@ -882,23 +1077,24 @@
                 // Independent segments leave tracking gaps open without NaN geometry.
                 const trailPoints = [];
                 const trailEndFrames = [];
-                const step = Math.max(1, Math.floor(data.frameCount / 2000));
-                let previous = null;
-                
-                for(let f = 0; f < data.frameCount; f += step) {
-                    const pBase = (f * playbackData.numObjects + i) * 3;
-                    const v = new THREE.Vector3(data.positions[pBase], data.positions[pBase+1], data.positions[pBase+2]);
-                    
-                    if (Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)) {
-                        if (previous) { trailPoints.push(previous, v); trailEndFrames.push(f); }
-                        previous = v;
-                    } else {
-                        previous = null;
+                const step = Math.max(1, Math.ceil((data.frameCount - 1) / 2000));
+                const pos = data.positions;
+                let previous = -1;
+                // Inspect every sample for gaps, but only upload decimated segments.
+                for (let f = 0; f < data.frameCount; f++) {
+                    const p = (f * data.numObjects + i) * 3;
+                    if (!finite(pos[p]) || !finite(pos[p+1]) || !finite(pos[p+2])) {
+                        previous = -1;
+                        continue;
                     }
+                    if (previous >= 0) {
+                        if (f % step && f !== data.frameCount - 1) continue;
+                        trailPoints.push(pos[previous], pos[previous+1], pos[previous+2], pos[p], pos[p+1], pos[p+2]);
+                        trailEndFrames.push(f);
+                    }
+                    previous = p;
                 }
-                
-                const trailPositions = new Float32Array(trailPoints.length * 3);
-                trailPoints.forEach((point, idx) => point.toArray(trailPositions, idx * 3));
+                const trailPositions = new Float32Array(trailPoints);
                 const trailGeo = new THREE.LineSegmentsGeometry().setPositions(trailPositions);
                 trailGeo.instanceCount = trailEndFrames.length;
                 const trailMat = new THREE.LineMaterial({
@@ -913,7 +1109,7 @@
                 const trailObj = new THREE.LineSegments2(trailGeo, trailMat);
                 // 追従モードの計算用に保存
                 trailObj.userData.step = step;
-                trailObj.userData.maxPoints = trailPoints.length;
+                trailObj.userData.maxPoints = trailPoints.length / 3;
                 trailObj.userData.endFrames = Uint32Array.from(trailEndFrames);
 
                 scene.add(group);
@@ -949,24 +1145,17 @@
                 const obj = data.objects[idx];
                 const colorHex = objectColors[idx];
                 
-                const itemDiv = document.createElement('div');
-                itemDiv.className = 'flex items-center gap-3 bg-slate-800/10 hover:bg-slate-700/40 p-2 rounded-md transition-colors cursor-pointer';
+                const itemDiv = document.createElement('label');
+                itemDiv.className = 'choice';
                 
                 const checkbox = document.createElement('input');
                 checkbox.type = 'checkbox';
-                checkbox.checked = false; // デフォルト非表示
+                checkbox.checked = !!preferences?.initialSelectAll;
                 checkbox.id = `rb-cb-${idx}`;
-                checkbox.className = 'w-4 h-4 text-blue-600 bg-gray-900 border-gray-600 rounded focus:ring-blue-500 cursor-pointer shrink-0';
                 
-                itemDiv.addEventListener('click', (e) => {
-                    if(e.target !== checkbox) {
-                        checkbox.checked = !checkbox.checked;
-                        updateSceneState();
-                    }
-                });
                 checkbox.addEventListener('change', updateSceneState);
 
-                const colorIndicator = document.createElement('div');
+                const colorIndicator = document.createElement('span');
                 colorIndicator.className = 'w-3 h-3 rounded-full flex-shrink-0';
                 colorIndicator.style.backgroundColor = colorHex;
 
@@ -982,6 +1171,7 @@
             });
 
             objectCountLabel.textContent = playbackData.rigidBodyIndices.length;
+            toggleAllRbs.disabled = playbackData.rigidBodyIndices.length === 0;
 
             if (!bbox.isEmpty()) {
                 const center = new THREE.Vector3();
@@ -1002,14 +1192,17 @@
                 scene.add(gridHelper);
             }
 
+            // Set the reference once per CSV, before the user can zoom or pan.
+            const initialDistance = camera.position.distanceTo(controls.target);
+            const halfFov = THREE.MathUtils.degToRad(camera.getEffectiveFOV()) / 2;
+            playbackData.initialViewHeight = 2 * initialDistance * Math.tan(halfFov);
             applyFrameData(0);
-            updateSceneState();
+            togglePlayback(preferences?.autoplay ?? true);
+            applyAppearance();
 
             loadingOverlay.classList.add('hidden');
             controlPanel.classList.remove('hidden');
             btnReset.classList.remove('hidden');
-            
-            togglePlayback(true);
         }
 
         const q1 = new THREE.Quaternion();
@@ -1038,6 +1231,9 @@
             const idx2 = currentFrameIdx + 1;
             const t1 = times[idx1];
             const t2 = times[idx2];
+            // A missing next frame must not hide the last measured position.
+            if (time === t1) return applyExactFrame(idx1);
+            if (time === t2) return applyExactFrame(idx2);
             const ratio = (t2 === t1) ? 0 : (time - t1) / (t2 - t1);
 
             for (let i = 0; i < numObjects; i++) {
@@ -1099,14 +1295,7 @@
             const showMarkerTrail = toggleMarkerTrail.checked;
             const isFollow = !toggleTrailAll.checked;
 
-            const dist = camera.position.distanceTo(controls.target);
-            const vFov = camera.fov * Math.PI / 180;
-            const visibleHeight = 2 * Math.tan(vFov / 2) * dist;
-            
-            const rbScale = visibleHeight * 0.03 * globalSettings.rbSize; 
-            const markerScale = visibleHeight * 0.003 * globalSettings.markerSize;
-
-            let anySelected = false;
+            let selectedCount = 0;
 
             playbackData.rigidBodyIndices.forEach(rbIdx => {
                 const rbObj = playbackData.objects[rbIdx];
@@ -1115,15 +1304,12 @@
                 const cb = document.getElementById(`rb-cb-${rbIdx}`);
                 const isRbChecked = cb ? cb.checked : false;
                 
-                if (isRbChecked) anySelected = true;
+                if (isRbChecked) selectedCount++;
                 
                 const rbIsMissing = rbGroup.userData.positionValid === false;
 
                 // 剛体の表示制御
                 rbGroup.visible = isRbChecked && showRb && !rbIsMissing;
-                if (rbGroup.children[0]) rbGroup.children[0].scale.set(rbScale, rbScale, rbScale);
-                if (rbGroup.children[1]) rbGroup.children[1].scale.set(rbScale, rbScale, rbScale);
-                if (rbGroup.children[2]) rbGroup.children[2].scale.set(rbScale * 1.2, rbScale * 1.2, rbScale * 1.2);
 
                 // 剛体軌跡の表示制御
                 if (playbackData.trails[rbIdx]) {
@@ -1145,9 +1331,6 @@
                     
                     // マーカーの表示制御
                     mGroup.visible = isRbChecked && showMarker && !mIsMissing;
-                    if (mGroup.children[0]) {
-                        mGroup.children[0].scale.set(markerScale, markerScale, markerScale);
-                    }
 
                     // マーカー軌跡の表示制御
                     if (playbackData.trails[mIdx]) {
@@ -1196,8 +1379,7 @@
                     const mGroup = playbackData.meshes[mIdx];
                     const mIsMissing = mGroup.userData.positionValid === false;
                     
-                    mGroup.visible = showMarker && showUnassignedMarker && !mIsMissing; 
-                    if (mGroup.children[0]) mGroup.children[0].scale.set(markerScale, markerScale, markerScale);
+                    mGroup.visible = showMarker && showUnassignedMarker && !mIsMissing;
                     
                     if (playbackData.trails[mIdx]) {
                         const trail = playbackData.trails[mIdx];
@@ -1213,14 +1395,29 @@
                 }
             });
 
-            // 剛体未選択ヒントの表示制御
-            if (anySelected || showUnassignedMarker) {
-                noSelectionHint.classList.add('opacity-0');
-                setTimeout(() => { if(!anySelected && !showUnassignedMarker) noSelectionHint.classList.add('hidden'); }, 300);
-            } else {
-                noSelectionHint.classList.remove('hidden');
-                setTimeout(() => noSelectionHint.classList.remove('opacity-0'), 10);
+            const count = playbackData.rigidBodyIndices.length;
+            const allSelected = count > 0 && selectedCount === count;
+            const someSelected = selectedCount > 0 && !allSelected;
+            if (toggleAllRbs.checked !== allSelected) toggleAllRbs.checked = allSelected;
+            if (toggleAllRbs.indeterminate !== someSelected) toggleAllRbs.indeterminate = someSelected;
+
+            // Only change the hint when its content or visibility changes.
+            const hint = selectedCount || showUnassignedMarker ? 'hidden'
+                : count === 0 ? 'markers' : isPlaying ? 'playing' : 'paused';
+            if (selectionHintState === hint) return;
+            selectionHintState = hint;
+            compactSelectionHint.textContent = hint === 'hidden' ? ''
+                : hint === 'markers' ? '「独立マーカーも描画」をオンにしてください。'
+                : hint === 'playing' ? '再生中です。剛体を選んでください。' : '表示する剛体を選んでください。';
+            if (hint === 'hidden') {
+                noSelectionHint.classList.add('hidden');
+                return;
             }
+            noSelectionTitle.textContent = hint === 'markers' ? '独立マーカーのみのデータです' : '表示する剛体を選択してください';
+            noSelectionDescription.textContent = hint === 'markers' ? '「独立マーカーも描画」をオンにしてください。'
+                : hint === 'playing' ? '再生中です。剛体を選ぶと現在の位置から表示されます。'
+                : '「オブジェクト」の剛体リストから選べます。';
+            noSelectionHint.classList.remove('hidden');
         }
 
         function disposeSceneResources() {
@@ -1233,25 +1430,40 @@
             });
             geometries.forEach(geometry => geometry.dispose());
             materials.forEach(material => material.dispose());
+            // Drop the last frame's mesh references even when the viewer is inactive.
+            renderer.renderLists?.dispose();
         }
 
         function resetApp() {
+            if (viewerLoading) return;
             currentTime = 0;
             currentFrameIdx = 0;
+            duration = 0;
             togglePlayback(false);
             toggleAllRbs.checked = false;
+            toggleAllRbs.indeterminate = false;
             tooltip.classList.add('hidden');
+            tooltip.textContent = '';
+            selectionHintState = '';
             noSelectionHint.classList.add('hidden');
             
             disposeSceneResources();
-            playbackData = { objects: [], numObjects: 0, frameCount: 0, times: null, positions: null, rotations: null, meshes: [], trails: [], markerLineSegments: [], rigidBodyIndices: [], markerIndices: [] };
+            playbackData = emptyPlaybackData();
             while(scene.children.length > 0){ scene.remove(scene.children[0]); }
             const gridHelper = new THREE.GridHelper(10, 20, 0x4b5563, 0x374151);
             scene.add(gridHelper);
             
             controlPanel.classList.add('hidden');
+            loadingOverlay.classList.add('hidden');
+            maximizePanelBtn.classList.remove('flex');
+            maximizePanelBtn.classList.add('hidden');
             rightPanel.classList.remove('flex'); rightPanel.classList.add('hidden');
             objectListContainer.innerHTML = '';
+            objectCountLabel.textContent = '0';
+            seekBar.value = 0;
+            fillSlider(seekBar, 0, 0, 0);
+            seekBar.max = 0;
+            timeCurrentLabel.textContent = timeTotalLabel.textContent = formatTime(0);
             btnReset.classList.add('hidden');
             dropZoneContainer.classList.remove('hidden');
             fileInput.value = '';
@@ -1259,4 +1471,5 @@
             camera.position.set(2, 2, 3);
             controls.target.set(0, 0, 0);
             controls.update();
+            viewerSettings?.refresh();
         }

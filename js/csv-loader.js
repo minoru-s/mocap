@@ -37,6 +37,27 @@
             const { block, local } = this.locate(index);
             return block.columns[offset][local];
         }
+        // Scan the four columns together so a full pass does not create row
+        // proxies or locate the same block separately for each coordinate.
+        forEachPosition({ xIndex, yIndex, zIndex }, visit) {
+            const { storage, start, end, indices, headerLength } = this;
+            if (indices) {
+                for (let i = headerLength; i < this.length; i++) {
+                    visit(this.value(i, 1), this.value(i, xIndex), this.value(i, yIndex), this.value(i, zIndex));
+                }
+                return;
+            }
+            const offsets = storage.columnOffsets;
+            for (let b = 0; b < storage.blocks.length; b++) {
+                const { columns, length } = storage.blocks[b];
+                const first = Math.max(0, start - storage.offsets[b]);
+                const last = Math.min(length, end - storage.offsets[b]);
+                if (first >= last) continue;
+                const time = columns[offsets[1]], x = columns[offsets[xIndex]];
+                const y = columns[offsets[yIndex]], z = columns[offsets[zIndex]];
+                for (let i = first; i < last; i++) visit(time[i], x?.[i], y?.[i], z?.[i]);
+            }
+        }
         row(index) {
             if (index < 0 || index >= this.length) return undefined;
             if (index < this.headerLength) return this.storage.headers[this.headerStart + index];
@@ -110,7 +131,9 @@
             worker.postMessage(payload);
         });
         const pending = queue.then(task);
-        queue = pending.catch(() => {});
+        // Keep only a completion signal. Retaining the result here would keep
+        // the last CSV's numeric buffers or trimmed Blob alive after a clear.
+        queue = pending.then(() => {}, () => {});
         return pending;
     }
 
@@ -137,7 +160,7 @@
         };
     }
 
-    function detectLengthUnit(rows) {
+    function detectLengthUnit(rows, { headerOnly = false } = {}) {
         const headers = [];
         let start = 0;
         for (; start < Math.min(rows.length, 30); start++) {
@@ -157,6 +180,7 @@
             }
         }
 
+        if (headerOnly) return { unit: null, source: 'unknown' };
         const type = headers.find(row => row[1] === 'Type') || [];
         const property = headers.find(row => row.includes('Position')) || [];
         const axes = headers[headers.length - 1] || [];
@@ -193,7 +217,7 @@
 
     window.MocapCsv = {
         parse(file, options) {
-            run({ type: 'read', file, mode: options.mode || 'position' }, options.progress)
+            return run({ type: 'read', file, mode: options.mode || 'position' }, options.progress)
                 .then(data => options.complete({ data }))
                 .catch(error => { if (options.error) options.error(error); });
         },
